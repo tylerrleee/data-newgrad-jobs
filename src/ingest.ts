@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database } from "./sqlite.ts";
 import { daysBetween } from "./dates.ts";
 import { LOCATION_PRIORITY, SOURCE_PRIORITY, type Listing, type SourceName } from "./job.ts";
 import { normalizeCompany, normalizeTitle } from "./text.ts";

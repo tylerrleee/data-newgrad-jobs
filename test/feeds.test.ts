@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database } from "../src/sqlite.ts";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { feedState, openDb, setAlerted } from "../src/db.ts";
 import { runFeeds } from "../src/feeds.ts";

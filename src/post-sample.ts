@@ -1,4 +1,5 @@
 // Posts a few made-up jobs to check the Slack setup and message layout. Doesn't touch the database.
+import { setTimeout as sleep } from "node:timers/promises";
 import { slackConfig } from "./config.ts";
 import { createSlackPoster, type JobMessage } from "./slack.ts";
 
@@ -33,7 +34,7 @@ const { token, channel } = slackConfig();
 const poster = createSlackPoster(token, channel);
 for (const [index, sample] of samples.entries()) {
   // chat.postMessage allows about one message per second per channel.
-  if (index > 0) await Bun.sleep(1100);
+  if (index > 0) await sleep(1100);
   await poster.post({ ...sample, sources: ["Simplify"], moreInThread: 0 });
 }
 console.log(`Posted ${samples.length} sample jobs to ${channel}`);

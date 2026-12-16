@@ -1,5 +1,7 @@
-import type { Database } from "bun:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Database } from "./sqlite.ts";
 import { addDays, etDay } from "./dates.ts";
+import { pastDeadline } from "./deadline.ts";
 import { isGraduateOnly, isHighSchoolOnly } from "./degree.ts";
 import { needsExperience, type Requirement } from "./experience.ts";
 import { SOURCE_LABELS, type SourceName } from "./job.ts";
@@ -14,6 +16,8 @@ export const LOOKALIKE_DAYS = 3;
 const PACE_MS = 1100;
 /** Slack rejecting this many messages in a row points at a problem with every message, not one. */
 const MAX_REJECTED_IN_A_ROW = 3;
+/** How many posts pass between calls to PostOptions.checkpoint. */
+const CHECKPOINT_EVERY = 10;
 
 export interface PostOptions {
   channel: string;
@@ -24,6 +28,10 @@ export interface PostOptions {
   /** Also post jobs whose only locations are outside the US. */
   postInternational?: boolean;
   paceMs?: number;
+  /** Epoch milliseconds; no job is claimed after it, and the rest wait for the next run. */
+  deadline?: number;
+  /** Called after every CHECKPOINT_EVERY posts, so a crash repeats at most that many. */
+  checkpoint?: () => Promise<void>;
 }
 
 export interface JobRow {
@@ -185,11 +193,15 @@ export async function postPending(db: Database, poster: SlackPoster, options: Po
   const release = db.query(`UPDATE jobs SET post_state = 'pending', claimed_at = NULL, post_error = $error WHERE id = $id`);
   const markFailed = db.query(`UPDATE jobs SET post_state = $state, post_error = $error WHERE id = $id`);
 
-  const pace = () => Bun.sleep(options.paceMs ?? PACE_MS);
+  const pace = () => sleep(options.paceMs ?? PACE_MS);
   let sent = 0;
   let rejectedInARow = 0;
   for (const [index, job] of candidates.entries()) {
     if (sent >= options.maxPosts) {
+      summary.deferred = candidates.length - index;
+      break;
+    }
+    if (pastDeadline(options.deadline)) {
       summary.deferred = candidates.length - index;
       break;
     }
@@ -241,6 +253,7 @@ export async function postPending(db: Database, poster: SlackPoster, options: Po
         break;
       }
     }
+    if (options.checkpoint && sent % CHECKPOINT_EVERY === 0) await options.checkpoint();
     await pace();
   }
 
@@ -261,6 +274,7 @@ async function updateParents(db: Database, poster: SlackPoster, options: PostOpt
     .all({ channel: options.channel });
   const setShown = db.query("UPDATE jobs SET shown_replies = $replies WHERE id = $id");
   for (const parent of parents) {
+    if (pastDeadline(options.deadline)) return;
     try {
       await poster.update(parent.slack_ts!, message(parent, parent.replies));
       summary.updated++;
@@ -273,7 +287,7 @@ async function updateParents(db: Database, poster: SlackPoster, options: PostOpt
       summary.notUpdated++;
     }
     setShown.run({ id: parent.id, replies: parent.replies });
-    await Bun.sleep(options.paceMs ?? PACE_MS);
+    await sleep(options.paceMs ?? PACE_MS);
   }
 }
 

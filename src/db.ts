@@ -1,5 +1,5 @@
-import { Database } from "bun:sqlite";
 import { CANONICAL_VERSION, canonicalKey } from "./canonical.ts";
+import { type Database, openDatabase } from "./sqlite.ts";
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -84,9 +84,13 @@ const SCHEMA = `
     FROM listings l JOIN jobs j ON j.id = l.job_id;
 `;
 
-export function openDb(path: string): Database {
-  const db = new Database(path, { create: true, strict: true });
-  db.run("PRAGMA journal_mode = WAL");
+/**
+ * WAL suits a database that stays on one disk. The Lambda copies the file to and from S3, so it
+ * uses DELETE: the whole database is then the one file, with no -wal/-shm beside it.
+ */
+export function openDb(path: string, journalMode: "WAL" | "DELETE" = "WAL"): Database {
+  const db = openDatabase(path);
+  db.run(`PRAGMA journal_mode = ${journalMode}`);
   db.run("PRAGMA busy_timeout = 5000");
   db.run("PRAGMA foreign_keys = ON");
   db.run(SCHEMA);

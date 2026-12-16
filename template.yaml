@@ -1,0 +1,149 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: jobbo - polls the new-grad job feeds every hour and posts new jobs to Slack.
+
+# Build first (`bun run build` writes dist/handler.mjs), then `sam deploy --guided`. See README.md.
+
+Parameters:
+  SlackChannelId:
+    Type: String
+    Description: The channel jobs are posted to (SLACK_CHANNEL_ID).
+  SlackTokenParameter:
+    Type: String
+    Default: /jobbo/slack-bot-token
+    Description: Name of the SSM SecureString parameter holding the bot token. Create it yourself; it is not in this template.
+  ScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Leave DISABLED until the database has been copied over from the old server (see README.md).
+  MaxPostsPerRun:
+    Type: Number
+    Default: 20
+  PostInternational:
+    Type: String
+    Default: "0"
+    AllowedValues: ["0", "1"]
+  LimitConcurrency:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Reserve one concurrent execution so runs can never overlap. A new account's quota may be too low to
+      reserve any (it must leave 10 unreserved); set false then. Overlapping runs are still caught by the
+      conditional save, which fails the later one.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Gets an email when an invocation fails. Leave empty for no alarm notifications.
+
+Conditions:
+  ReserveConcurrency: !Equals [!Ref LimitConcurrency, "true"]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  Snapshots:
+    Type: AWS::S3::Bucket
+    Properties:
+      # The database is one object, saved after every run. Versioning keeps the last two weeks of
+      # them, so a bad run can be rolled back by restoring an older version.
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 14
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: One jobbo run - restores the database from S3, polls, posts, saves it back.
+      CodeUri: dist/
+      Handler: handler.handler
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 512
+      # A run stops starting work 90s before this (SAVE_MARGIN_MS in src/lambda.ts) so it can save.
+      Timeout: 600
+      ReservedConcurrentExecutions: !If [ReserveConcurrency, 1, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          NODE_OPTIONS: --enable-source-maps --disable-warning=ExperimentalWarning
+          JOBBO_DB_PATH: /tmp/jobbo.sqlite
+          JOBBO_SNAPSHOT_BUCKET: !Ref Snapshots
+          JOBBO_SLACK_TOKEN_PARAM: !Ref SlackTokenParameter
+          SLACK_CHANNEL_ID: !Ref SlackChannelId
+          JOBBO_MAX_POSTS_PER_RUN: !Ref MaxPostsPerRun
+          JOBBO_POST_INTERNATIONAL: !Ref PostInternational
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub ${Snapshots.Arn}/jobbo.sqlite
+            # Without it S3 answers a missing object with AccessDenied, and the first run would fail.
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt Snapshots.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SlackTokenParameter}
+      Events:
+        Hourly:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 hour)
+            # No flexible window: ECR is read at most every 55 minutes, which a start drifting by up
+            # to the window could miss, delaying it to the next hour.
+            FlexibleTimeWindow:
+              Mode: "OFF"
+            State: !Ref ScheduleState
+            Input: "{}"
+            # A retry would be a second run for the same hour. The next one comes in an hour anyway.
+            RetryPolicy:
+              MaximumRetryAttempts: 0
+              MaximumEventAgeInSeconds: 60
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  FailedRuns:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: A jobbo run failed. If posts may have gone out, check the logs for jobs left claimed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+Outputs:
+  BucketName:
+    Description: Holds jobbo.sqlite, the database. Seed it from the old server before enabling the schedule.
+    Value: !Ref Snapshots
+  FunctionName:
+    Value: !Ref Function

@@ -1,6 +1,8 @@
-import type { Database } from "bun:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Database } from "./sqlite.ts";
 import { canonicalKey } from "./canonical.ts";
 import { saveDescription } from "./db.ts";
+import { pastDeadline } from "./deadline.ts";
 import { get, HttpError, redirectTarget } from "./http.ts";
 import type { Log } from "./log.ts";
 import { holdReason, type ListingRow } from "./post.ts";
@@ -178,6 +180,8 @@ export interface DescribeOptions {
   log: Log;
   fetch?: (urls: string[]) => Promise<Description>;
   paceMs?: number;
+  /** Epoch milliseconds; no posting is started after it, and the rest wait for the next run. */
+  deadline?: number;
 }
 
 /**
@@ -201,6 +205,7 @@ export async function describePending(db: Database, options: DescribeOptions): P
   const counts = { ok: 0, unavailable: 0, failed: 0 };
   let tried = 0;
   for (const job of jobs) {
+    if (pastDeadline(options.deadline)) break;
     const listings = listingsOf.all({ id: job.id });
     // Jobs held back for another reason are never posted, so their postings aren't needed.
     if (holdReason(listings, options.postInternational) !== undefined) continue;
@@ -219,7 +224,7 @@ export async function describePending(db: Database, options: DescribeOptions): P
         options.log.warn(`could not read the posting of job ${job.id} (${job.url}): ${String(error)}`);
       }
     }
-    await Bun.sleep(options.paceMs ?? PACE_MS);
+    await sleep(options.paceMs ?? PACE_MS);
   }
   if (tried > 0) {
     options.log.info(

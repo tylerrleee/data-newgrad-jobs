@@ -1,7 +1,7 @@
-import { beforeEach, describe, expect, test } from "bun:test";
-import type { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import type { Database } from "../src/sqlite.ts";
 import { openDb } from "../src/db.ts";
-import { describePending, endpoint, htmlToText, type Description } from "../src/description.ts";
+import { describePending, endpoint, fetchDescription, htmlToText, type Description } from "../src/description.ts";
 import { HttpError } from "../src/http.ts";
 import { ingest } from "../src/ingest.ts";
 import type { Log } from "../src/log.ts";
@@ -71,6 +71,123 @@ describe("endpoint", () => {
   test("other sites aren't read", () => {
     expect(endpoint("https://careers-acme.icims.com/jobs/12345/data-analyst/job")).toBeUndefined();
     expect(endpoint("not a url")).toBeUndefined();
+  });
+});
+
+describe("fetchDescription", () => {
+  // The ATS hosts are fixed, so requests are answered by URL instead of by a local server.
+  type Reply = Response | (() => Promise<Response>);
+  let routes: Map<string, Reply>;
+  let requested: string[];
+  let spy: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
+
+  const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  const redirect = (location: string) => new Response(null, { status: 301, headers: { Location: location } });
+
+  beforeEach(() => {
+    routes = new Map();
+    requested = [];
+    spy = spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      requested.push(url);
+      const reply = routes.get(url);
+      if (reply === undefined) return new Response("not found", { status: 404 });
+      return typeof reply === "function" ? reply() : reply.clone();
+    }) as typeof fetch);
+  });
+  afterEach(() => spy.mockRestore());
+
+  const greenhouseApi = "https://boards-api.greenhouse.io/v1/boards/acme/jobs/1";
+  const greenhouseJob = json({ content: "&lt;p&gt;3+ years of experience&lt;/p&gt;" });
+
+  test("reads a Greenhouse board posting", async () => {
+    routes.set(greenhouseApi, greenhouseJob);
+    expect(await fetchDescription(["https://job-boards.greenhouse.io/acme/jobs/1"])).toEqual({
+      status: "ok",
+      text: "3+ years of experience",
+    });
+    expect(requested).toEqual([greenhouseApi]);
+  });
+
+  test("reads Lever, Ashby and Workday postings", async () => {
+    const id = "6ed76ce8-4156-4b60-b120-403538bd66cd";
+    routes.set(`https://api.lever.co/v0/postings/acme/${id}`, json({ descriptionPlain: "Lever text" }));
+    routes.set("https://api.ashbyhq.com/posting-api/job-board/acme", json({ jobs: [{ id, descriptionHtml: "<p>Ashby text</p>" }] }));
+    routes.set(
+      "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/careers/job/NYC/Analyst_R1",
+      json({ jobPostingInfo: { jobDescription: "<p>Workday text</p>" } }),
+    );
+    expect(await fetchDescription([`https://jobs.lever.co/acme/${id}`])).toEqual({ status: "ok", text: "Lever text" });
+    expect(await fetchDescription([`https://jobs.ashbyhq.com/acme/${id}`])).toEqual({ status: "ok", text: "Ashby text" });
+    expect(await fetchDescription(["https://acme.wd1.myworkdayjobs.com/en-US/careers/job/NYC/Analyst_R1"])).toEqual({
+      status: "ok",
+      text: "Workday text",
+    });
+  });
+
+  test("finds the board of a Greenhouse job on a company site from the embed redirect", async () => {
+    routes.set(
+      "https://boards.greenhouse.io/embed/job_app?token=1",
+      redirect("https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"),
+    );
+    routes.set(greenhouseApi, greenhouseJob);
+    expect(await fetchDescription(["https://acme.com/careers/1?gh_jid=1"])).toEqual({
+      status: "ok",
+      text: "3+ years of experience",
+    });
+    // The redirect names the board, so its target is never requested.
+    expect(requested).toEqual(["https://boards.greenhouse.io/embed/job_app?token=1", greenhouseApi]);
+  });
+
+  test("a URL with the board in it goes before the embed lookup, whatever the order", async () => {
+    routes.set(greenhouseApi, greenhouseJob);
+    const description = await fetchDescription([
+      "https://acme.com/careers/1?gh_jid=1",
+      "https://job-boards.greenhouse.io/acme/jobs/1",
+    ]);
+    expect(description.status).toBe("ok");
+    expect(requested).toEqual([greenhouseApi]);
+  });
+
+  test("an empty posting falls through to the job's next URL", async () => {
+    const id = "6ed76ce8-4156-4b60-b120-403538bd66cd";
+    routes.set(greenhouseApi, json({ content: "" }));
+    routes.set(`https://api.lever.co/v0/postings/acme/${id}`, json({ descriptionPlain: "Lever text" }));
+    expect(
+      await fetchDescription(["https://job-boards.greenhouse.io/acme/jobs/1", `https://jobs.lever.co/acme/${id}`]),
+    ).toEqual({ status: "ok", text: "Lever text" });
+  });
+
+  test("an Ashby board without the job is unavailable", async () => {
+    routes.set("https://api.ashbyhq.com/posting-api/job-board/acme", json({ jobs: [] }));
+    expect(await fetchDescription(["https://jobs.ashbyhq.com/acme/f718bcfe-3f5b-4682-a294-697499caf813"])).toEqual({
+      status: "unavailable",
+    });
+  });
+
+  test("sites jobbo can't read are unavailable without a request", async () => {
+    expect(
+      await fetchDescription(["https://careers-acme.icims.com/jobs/12345/data-analyst/job", "https://acme.com/jobs/7"]),
+    ).toEqual({ status: "unavailable" });
+    expect(requested).toEqual([]);
+  });
+
+  test("an embed redirect that names no board is unavailable", async () => {
+    routes.set("https://boards.greenhouse.io/embed/job_app?token=1", redirect("https://acme.com/careers"));
+    expect(await fetchDescription(["https://acme.com/careers/1?gh_jid=1"])).toEqual({ status: "unavailable" });
+    expect(requested).toEqual(["https://boards.greenhouse.io/embed/job_app?token=1"]);
+  });
+
+  test("an HTTP error throws with its status, for describePending to sort out", async () => {
+    routes.set(greenhouseApi, new Response("forbidden", { status: 403 }));
+    const error = await fetchDescription(["https://job-boards.greenhouse.io/acme/jobs/1"]).catch((caught) => caught);
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).status).toBe(403);
+  });
+
+  test("a network failure throws", async () => {
+    routes.set(greenhouseApi, () => Promise.reject(new TypeError("fetch failed")));
+    await expect(fetchDescription(["https://job-boards.greenhouse.io/acme/jobs/1"])).rejects.toThrow("fetch failed");
   });
 });
 

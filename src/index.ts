@@ -15,7 +15,7 @@ const USAGE = `usage:
   bun src/index.ts --mark-posted <id> [ts]      a claimed job did reach Slack`;
 
 const { values, positionals } = parseArgs({
-  args: Bun.argv.slice(2),
+  args: process.argv.slice(2),
   options: {
     "dry-run": { type: "boolean", default: false },
     watch: { type: "boolean", default: false },
@@ -58,7 +58,7 @@ if (values["mark-posted"]) {
 }
 
 const dryRun = values["dry-run"];
-const slack = dryRun ? { channel: Bun.env.SLACK_CHANNEL_ID ?? "dry-run" } : slackConfig();
+const slack = dryRun ? { channel: process.env.SLACK_CHANNEL_ID ?? "dry-run" } : slackConfig();
 const poster = "token" in slack ? createSlackPoster(slack.token, slack.channel, log) : printingPoster(log);
 const run = () => runOnce(db, sources, { channel: slack.channel, poster, dryRun, log });
 

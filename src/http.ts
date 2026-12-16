@@ -20,7 +20,7 @@ export interface GetOptions {
   etag?: string;
   range?: string;
   timeoutMs: number;
-  /** Set false for identity requests so a compressed body is reported rather than mangled. */
+  /** Set false for identity requests so a compressed body is reported as an error, not decoded. */
   decompress?: boolean;
 }
 
@@ -73,7 +73,7 @@ export async function get(url: string, options: GetOptions): Promise<GetResult> 
   let response: Response;
   // Redirects are followed by hand so a request never reaches another site or a disallowed path.
   for (let target = requested, hops = 0; ; hops++) {
-    response = await fetch(target, { headers, signal, decompress: options.decompress ?? true, redirect: "manual" });
+    response = await fetch(target, { headers, signal, redirect: "manual" });
     const location = response.headers.get("location");
     if (response.status < 300 || response.status > 399 || response.status === 304 || !location) break;
     await response.body?.cancel();

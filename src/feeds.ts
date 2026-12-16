@@ -1,5 +1,6 @@
-import type { Database } from "bun:sqlite";
+import type { Database } from "./sqlite.ts";
 import { feedState, recordAttempt, recordFailure, recordSuccess, storedRaw } from "./db.ts";
+import { pastDeadline } from "./deadline.ts";
 import { HttpError } from "./http.ts";
 import { ingest } from "./ingest.ts";
 import type { JobSource } from "./job.ts";
@@ -43,6 +44,8 @@ export async function runFeeds(
   sources: JobSource[],
   now: Date,
   log: (line: string) => void = console.log,
+  /** Feeds not started by then stay due, so the next run takes them. */
+  deadline?: number,
 ): Promise<FeedsResult> {
   const result: FeedsResult = { failed: false, alerts: [] };
   for (const source of sources) {
@@ -55,6 +58,10 @@ export async function runFeeds(
     );
     if (now < due) {
       log(`${source.name}: skipped until ${time(due)}`);
+      continue;
+    }
+    if (pastDeadline(deadline)) {
+      log(`${source.name}: out of time, left for the next run`);
       continue;
     }
     // Committed before the request, so crashes and overlapping runs still respect the interval.

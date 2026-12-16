@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database } from "../src/sqlite.ts";
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError } from "@slack/web-api";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { openDb, saveDescription } from "../src/db.ts";

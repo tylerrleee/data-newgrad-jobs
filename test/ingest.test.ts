@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database } from "../src/sqlite.ts";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { canonicalKey } from "../src/canonical.ts";
 import { openDb, rekeyIfCanonicalChanged, setMeta } from "../src/db.ts";
